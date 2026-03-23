@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Regime Terminal v25 ELITE</title>
+
+<style>
+body { background:#0b0f14; color:#e6edf3; font-family:Arial; }
+.container { padding:10px; display:flex; flex-direction:column; gap:10px; }
+
+.card {
+  background:#111821;
+  padding:12px;
+  border-radius:10px;
+  border:1px solid #1f2a36;
+}
+
+.tabs { display:flex; gap:10px; }
+.tab { padding:8px; background:#1f2a36; border-radius:6px; cursor:pointer; }
+.active { background:#00ff9c; color:black; }
+
+.big { text-align:center; font-weight:bold; }
+.small { font-size:12px; color:#9aa4ad; }
+
+.good { color:#00ff9c; }
+.bad { color:#ff4d4d; }
+
+canvas { width:100%; height:200px; }
+
+.table { font-size:12px; }
+.row { display:flex; justify-content:space-between; padding:4px 0; border-bottom:1px solid #1f2a36; }
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<div class="tabs">
+  <div class="tab active" onclick="switchTab('live')">LIVE</div>
+  <div class="tab" onclick="switchTab('backtest')">BACKTEST</div>
+</div>
+
+<div id="live">
+  <div class="card" id="status"></div>
+  <div class="card"><canvas id="chart"></canvas></div>
+  <div class="card" id="session"></div>
+  <div class="card" id="leader"></div>
+  <div class="card" id="execution"></div>
+  <div class="card table" id="pairs"></div>
+</div>
+
+<div id="backtest" style="display:none;">
+  <div class="card"><canvas id="equity"></canvas></div>
+  <div class="card" id="bt"></div>
+</div>
+
+</div>
+
+<script>
+
+let lastLeader = null;
+
+function switchTab(t){
+  document.getElementById("live").style.display = t==="live"?"block":"none";
+  document.getElementById("backtest").style.display = t==="backtest"?"block":"none";
+}
+
+// ===== SESSION =====
+
+function getSession(){
+  let h = new Date().getUTCHours();
+
+  if(h>=0 && h<7) return "ASIA";
+  if(h>=7 && h<13) return "EUROPE";
+  return "US";
+}
+
+// ===== DATA =====
+
+async function fetchBTC(){
+  let r = await fetch("https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=300");
+  let d = await r.json();
+  return d.map(x=>parseFloat(x[4]));
+}
+
+async function fetchYahoo(symbol){
+  try{
+    let proxy="https://corsproxy.io/?";
+    let url=`https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?range=6mo&interval=1d`;
+    let r=await fetch(proxy+encodeURIComponent(url));
+    let d=await r.json();
+    return d.chart.result[0].indicators.quote[0].close.filter(x=>x!=null);
+  }catch{return null;}
+}
+
+// ===== MATH =====
+
+function corr(a,b){
+  let mA=a.reduce((x,y)=>x+y)/a.length;
+  let mB=b.reduce((x,y)=>x+y)/b.length;
+  let num=0,dA=0,dB=0;
+  for(let i=0;i<a.length;i++){
+    num+=(a[i]-mA)*(b[i]-mB);
+    dA+=(a[i]-mA)**2;
+    dB+=(b[i]-mB)**2;
+  }
+  return num/Math.sqrt(dA*dB);
+}
+
+function z(arr){
+  let m=arr.reduce((a,b)=>a+b)/arr.length;
+  let s=Math.sqrt(arr.map(x=>(x-m)**2).reduce((a,b)=>a+b)/arr.length);
+  return (arr[arr.length-1]-m)/s;
+}
+
+// ===== CHART =====
+
+function draw(canvasId,data){
+  let c=document.getElementById(canvasId);
+  let ctx=c.getContext("2d");
+  ctx.clearRect(0,0,c.width,c.height);
+
+  let max=Math.max(...data);
+  let min=Math.min(...data);
+
+  ctx.beginPath();
+  ctx.strokeStyle="#00ff9c";
+
+  data.forEach((v,i)=>{
+    let x=i*(c.width/data.length);
+    let y=c.height-((v-min)/(max-min))*c.height;
+    i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+  });
+
+  ctx.stroke();
+}
+
+// ===== ENGINE =====
+
+async function run(){
+
+  document.getElementById("status").innerText="Fetching...";
+
+  let btc = await fetchBTC();
+
+  let assets=[
+    {name:"OIL",sym:"CL=F"},
+    {name:"GOLD",sym:"GC=F"},
+    {name:"SILVER",sym:"SI=F"},
+    {name:"NASDAQ",sym:"^IXIC"},
+    {name:"DXY",sym:"DX-Y.NYB"}
+  ];
+
+  let pairs=[];
+
+  for(let a of assets){
+
+    let data = await fetchYahoo(a.sym);
+    if(!data) continue;
+
+    let len=Math.min(btc.length,data.length);
+    let b=btc.slice(-len);
+    let d=data.slice(-len);
+
+    let spread=d.map((v,i)=>v-b[i]);
+    let c=corr(b,d);
+    let zz=z(spread);
+
+    let range=Math.max(...spread.slice(-20)) - Math.min(...spread.slice(-20));
+
+    pairs.push({
+      name:a.name,
+      spread,
+      corr:c,
+      z:zz,
+      vol:range
+    });
+
+  }
+
+  pairs.sort((a,b)=>Math.abs(b.z*b.corr)-Math.abs(a.z*a.corr));
+
+  let top = pairs[0];
+
+  draw("chart",top.spread);
+
+  // ===== SESSION =====
+  let session = getSession();
+
+  document.getElementById("session").innerHTML = `
+    <div class="big">Session: ${session}</div>
+  `;
+
+  // ===== REGIME SHIFT =====
+  let rotation="No change";
+  if(lastLeader && lastLeader !== top.name){
+    rotation=`${lastLeader} → ${top.name}`;
+  }
+  lastLeader = top.name;
+
+  document.getElementById("leader").innerHTML = `
+    <div class="big">Leader: ${top.name}</div>
+    <div class="small">Rotation: ${rotation}</div>
+  `;
+
+  // ===== STRICT FILTER =====
+
+  let valid =
+    Math.abs(top.z) > 1.8 &&
+    Math.abs(top.corr) > 0.5 &&
+    top.vol > 0.5;
+
+  let direction = "";
+
+  if(top.corr < 0){
+    direction = top.z < 0 ?
+      "LONG BTC / SHORT " + top.name :
+      "SHORT BTC / LONG " + top.name;
+  }else{
+    direction = top.z < 0 ?
+      "LONG BOTH" :
+      "SHORT BOTH";
+  }
+
+  document.getElementById("execution").innerHTML = `
+    <div class="big ${valid ? "good":"bad"}">
+      ${valid ? direction : "NO TRADE"}
+    </div>
+    <div class="small">
+      Z:${top.z.toFixed(2)} Corr:${top.corr.toFixed(2)} Vol:${top.vol.toFixed(2)}
+    </div>
+  `;
+
+  // ===== ALL PAIRS TABLE =====
+
+  let html="";
+
+  pairs.forEach(p=>{
+
+    let reason="OK";
+
+    if(Math.abs(p.z) < 1.8) reason="Weak Z";
+    else if(Math.abs(p.corr) < 0.5) reason="Weak Corr";
+    else if(p.vol < 0.5) reason="Low Vol";
+
+    html+=`
+      <div class="row">
+        <div>${p.name}</div>
+        <div>${p.z.toFixed(2)}</div>
+        <div>${p.corr.toFixed(2)}</div>
+        <div class="${reason==="OK"?"good":"bad"}">${reason}</div>
+      </div>
+    `;
+  });
+
+  document.getElementById("pairs").innerHTML = html;
+
+  document.getElementById("status").innerText="LIVE";
+
+}
+
+// ===== BACKTEST ===== (ίδιο με πριν)
+
+async function backtest(){
+
+  let btc=await fetchBTC();
+
+  let assets=["CL=F","GC=F","SI=F","^IXIC","DX-Y.NYB"];
+
+  let equity=[0];
+  let wins=0,loss=0;
+
+  for(let sym of assets){
+
+    let data=await fetchYahoo(sym);
+    if(!data) continue;
+
+    let len=Math.min(btc.length,data.length);
+    let b=btc.slice(-len);
+    let d=data.slice(-len);
+
+    for(let i=50;i<len-1;i++){
+
+      let spread=d.slice(i-50,i).map((v,j)=>v-b[i-50+j]);
+      let zz=z(spread);
+
+      if(Math.abs(zz)>1.8){
+
+        let pnl=((d[i+1]-b[i+1])-(d[i]-b[i]))*(zz<0?1:-1);
+
+        equity.push(equity.at(-1)+pnl);
+
+        pnl>0?wins++:loss++;
+
+      }
+
+    }
+
+  }
+
+  draw("equity",equity);
+
+  let total=wins+loss;
+  let winrate=((wins/total)*100).toFixed(1);
+
+  document.getElementById("bt").innerHTML=`
+    <div class="big">Trades: ${total}</div>
+    <div class="small">Winrate: ${winrate}%</div>
+  `;
+}
+
+run();
+backtest();
+setInterval(run,60000);
+
+</script>
+
+</body>
+</html>
